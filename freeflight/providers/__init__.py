@@ -1,6 +1,7 @@
 from .base import Provider, ProviderBlocked, ProviderBusy, ProviderError, Unsupported, haversine_nm
 from .opensky import OpenSky, parse_states
 from .readsb import AdsbFi, AdsbLol, AirplanesLive, parse_readsb
+from .flyitaly import FlyItalyAdsb
 
 READSB_PROVIDERS = {cls.name: cls for cls in (AdsbLol, AirplanesLive, AdsbFi)}
 
@@ -9,6 +10,7 @@ __all__ = [
     "AdsbFi",
     "AdsbLol",
     "AirplanesLive",
+    "FlyItalyAdsb",
     "OpenSky",
     "Provider",
     "ProviderBlocked",
