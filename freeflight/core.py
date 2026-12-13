@@ -91,6 +91,7 @@ class FreeFlight:
         self.enricher = Enricher(s.enrich_ttl, s.photos)
         self._inflight: dict[str, asyncio.Task] = {}
         self._world: tuple[float, FlightsResponse] | None = None
+        self._opensky_world: tuple[float, list[Aircraft], ProviderReport] | None = None
         self._world_lock = asyncio.Lock()
         self._client: httpx.AsyncClient | None = None
 
@@ -211,25 +212,44 @@ class FreeFlight:
         inside = [a for a in res.aircraft if in_bbox(a, lamin, lomin, lamax, lomax)]
         return res.model_copy(update={"aircraft": inside, "count": len(inside)})
 
-    async def _flyitaly_regions(self) -> tuple[list[Aircraft], list[ProviderReport]]:
-        """Sample real ADS-B aircraft around several regions within the free API's radius cap."""
-        provider = self.providers.get("flyitalyadsb")
-        if provider is None:
-            return [], []
-        regions = (
-            (40.7, -74.0),    # North America east
-            (34.0, -118.2),   # North America west
-            (50.0, 10.0),     # Europe
-            (25.2, 55.3),     # Middle East
-            (28.6, 77.2),     # South Asia
-            (35.7, 139.7),   # Japan
-            (-23.5, -46.6),   # South America
+    async def _regional_provider(
+        self, provider: Provider, regions: tuple[tuple[float, float], ...]
+    ) -> tuple[list[Aircraft], list[ProviderReport]]:
+        """Sample real aircraft across regions, respecting each provider's request pacing."""
+        aircraft_lists: list[list[Aircraft]] = []
+        reports: list[ProviderReport] = []
+        # Sequential calls avoid exceeding each provider's own pacing window.
+        for lat, lon in regions:
+            items, report = await self._ask(provider, "point", {"lat": lat, "lon": lon, "radius": 250})
+            reports.append(report)
+            if report.ok:
+                aircraft_lists.append(items)
+        return merge_aircraft(aircraft_lists), reports
+
+    async def _regional_snapshot(self) -> tuple[list[Aircraft], list[ProviderReport]]:
+        """Collect observed positions from public community feeds plus FlyItaly's free regional API."""
+        community_regions = (
+            (40.7, -74.0), (34.0, -118.2), (41.9, -87.6), (49.3, -123.1),
+            (50.0, 10.0), (40.4, -3.7), (30.0, 31.2), (25.2, 55.3),
+            (28.6, 77.2), (1.35, 103.8), (35.7, 139.7), (-33.9, 151.2),
+            (-23.5, -46.6),
         )
-        async def sample(lat: float, lon: float) -> tuple[list[Aircraft], ProviderReport]:
-            return await self._ask(provider, "point", {"lat": lat, "lon": lon, "radius": 250})
-        results = await asyncio.gather(*(sample(lat, lon) for lat, lon in regions))
-        reports = [report for _, report in results]
-        return merge_aircraft([items for items, report in results if report.ok]), reports
+        flyitaly_regions = (
+            (40.7, -74.0), (34.0, -118.2), (50.0, 10.0), (25.2, 55.3),
+            (28.6, 77.2), (35.7, 139.7), (-23.5, -46.6),
+        )
+        jobs = []
+        for provider in self.providers.values():
+            if provider.name == "flyitalyadsb":
+                jobs.append(self._regional_provider(provider, flyitaly_regions))
+            elif "point" in provider.kinds:
+                jobs.append(self._regional_provider(provider, community_regions))
+        if not jobs:
+            return [], []
+        results = await asyncio.gather(*jobs)
+        aircraft_lists = [aircraft for aircraft, _ in results if aircraft]
+        reports = [report for _, provider_reports in results for report in provider_reports]
+        return merge_aircraft(aircraft_lists), reports
 
     async def world(self) -> FlightsResponse:
         """OpenSky global snapshot augmented with real FlyItalyADSB regional observations."""
@@ -242,11 +262,20 @@ class FreeFlight:
             base_aircraft: list[Aircraft] = []
             reports: list[ProviderReport] = []
             if self.opensky is not None:
-                res, rep = await self._ask(self.opensky, "world", {})
-                reports.append(rep)
-                if rep.ok:
-                    base_aircraft = res
-            regional, regional_reports = await self._flyitaly_regions()
+                # Keep anonymous OpenSky within its daily quota. Refresh regional ADS-B
+                # observations more often without re-requesting the global snapshot.
+                opensky_ttl = 90.0 if self.opensky.authenticated else 900.0
+                cached_opensky = self._opensky_world
+                if cached_opensky and time.time() - cached_opensky[0] < opensky_ttl:
+                    base_aircraft = cached_opensky[1]
+                    reports.append(cached_opensky[2])
+                else:
+                    res, rep = await self._ask(self.opensky, "world", {})
+                    reports.append(rep)
+                    if rep.ok:
+                        base_aircraft = res
+                        self._opensky_world = (time.time(), res, rep)
+            regional, regional_reports = await self._regional_snapshot()
             reports.extend(regional_reports)
             aircraft = merge_aircraft([base_aircraft, regional])
             if aircraft:
