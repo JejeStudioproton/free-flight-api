@@ -97,7 +97,8 @@ class ReadsbProvider(Provider):
         if kind == "point":
             p = {**p, "radius": min(int(round(p["radius"])), 250), "lat": round(p["lat"], 4), "lon": round(p["lon"], 4)}
         url = self.base + tmpl.format(**p)
-        data = await self.get_json(client, url)
+        request_headers = getattr(self, "request_headers", None)
+        data = await self.get_json(client, url, headers=request_headers) if request_headers else await self.get_json(client, url)
         return parse_readsb(data, self.name)
 
 
