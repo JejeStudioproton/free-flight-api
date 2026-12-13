@@ -20,6 +20,7 @@ from .enrich import Enricher, TTLCache
 from .models import Aircraft, FlightsResponse, ProviderReport
 from .providers import (
     READSB_PROVIDERS,
+    FlyItalyAdsb,
     OpenSky,
     Provider,
     ProviderBlocked,
@@ -74,7 +75,14 @@ class FreeFlight:
         self.settings = settings or Settings.from_env()
         s = self.settings
         if providers is None:
-            providers = [READSB_PROVIDERS[n]() for n in s.providers if n in READSB_PROVIDERS]
+            configured: list[Provider] = []
+            for name in s.providers:
+                if name == "flyitalyadsb":
+                    if s.flyitaly_api_key:
+                        configured.append(FlyItalyAdsb(s.flyitaly_api_key))
+                elif name in READSB_PROVIDERS:
+                    configured.append(READSB_PROVIDERS[name]())
+            providers = configured
         self.providers: dict[str, Provider] = {p.name: p for p in providers}
         if opensky is None and s.opensky_enabled:
             opensky = OpenSky(s.opensky_client_id, s.opensky_client_secret)
@@ -203,25 +211,53 @@ class FreeFlight:
         inside = [a for a in res.aircraft if in_bbox(a, lamin, lomin, lamax, lomax)]
         return res.model_copy(update={"aircraft": inside, "count": len(inside)})
 
+    async def _flyitaly_regions(self) -> tuple[list[Aircraft], list[ProviderReport]]:
+        """Sample real ADS-B aircraft around several regions within the free API's radius cap."""
+        provider = self.providers.get("flyitalyadsb")
+        if provider is None:
+            return [], []
+        regions = (
+            (40.7, -74.0),    # North America east
+            (34.0, -118.2),   # North America west
+            (50.0, 10.0),     # Europe
+            (25.2, 55.3),     # Middle East
+            (28.6, 77.2),     # South Asia
+            (35.7, 139.7),   # Japan
+            (-23.5, -46.6),   # South America
+        )
+        async def sample(lat: float, lon: float) -> tuple[list[Aircraft], ProviderReport]:
+            return await self._ask(provider, "point", {"lat": lat, "lon": lon, "radius": 250})
+        results = await asyncio.gather(*(sample(lat, lon) for lat, lon in regions))
+        reports = [report for _, report in results]
+        return merge_aircraft([items for items, report in results if report.ok]), reports
+
     async def world(self) -> FlightsResponse:
-        """Every aircraft currently tracked worldwide (OpenSky global snapshot, cached)."""
-        if self.opensky is None:
-            raise NoData("world snapshot needs OpenSky (FREEFLIGHT_OPENSKY=true)")
+        """OpenSky global snapshot augmented with real FlyItalyADSB regional observations."""
         ttl = self.settings.world_refresh
         if self._world and time.time() - self._world[0] < ttl:
             return self._world[1].model_copy(update={"cached": True})
         async with self._world_lock:
             if self._world and time.time() - self._world[0] < ttl:
                 return self._world[1].model_copy(update={"cached": True})
-            res, rep = await self._ask(self.opensky, "world", {})
-            if rep.ok:
-                snap = FlightsResponse(count=len(res), aircraft=res, providers=[rep], timestamp=time.time())
+            base_aircraft: list[Aircraft] = []
+            reports: list[ProviderReport] = []
+            if self.opensky is not None:
+                res, rep = await self._ask(self.opensky, "world", {})
+                reports.append(rep)
+                if rep.ok:
+                    base_aircraft = res
+            regional, regional_reports = await self._flyitaly_regions()
+            reports.extend(regional_reports)
+            aircraft = merge_aircraft([base_aircraft, regional])
+            if aircraft:
+                snap = FlightsResponse(count=len(aircraft), aircraft=aircraft, providers=reports, timestamp=time.time())
                 self._world = (time.time(), snap)
                 return snap
             if self._world:  # serve the last good snapshot rather than nothing
                 stale = self._world[1]
-                return stale.model_copy(update={"cached": True, "providers": [*stale.providers, rep]})
-            raise NoData(f"OpenSky unavailable: {rep.error}")
+                return stale.model_copy(update={"cached": True, "providers": [*stale.providers, *reports]})
+            detail = "; ".join(f"{r.name}: {r.error}" for r in reports if not r.ok and r.error)
+            raise NoData("No global or regional aircraft data available" + (f": {detail}" if detail else ""))
 
     async def lookup(self, kind: str, value: str) -> FlightsResponse:
         value = value.strip()
